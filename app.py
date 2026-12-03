@@ -7,7 +7,7 @@ import html
 from typing import List, Dict, Any, Optional, Tuple
 
 import pandas as pd
-import requests
+from private_sheets import PrivateSheets
 import streamlit as st
 import streamlit.components.v1 as components
 from reportlab.lib import colors
@@ -21,7 +21,6 @@ from reportlab.pdfgen import canvas
 # =========================
 st.set_page_config(page_title="Flooring Quote Prototype", layout="wide")
 
-APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxQ1JZ_fH53ORWx7q4-6hdP5LirqFvAIu4kVddosla9RzyYS_MOlOqBQ7NHvIxMSXyJlQ/exec"
 SHEET_ID = "10G98m8XHdySRTMWjbAUlQCZMH1NXCD6uca82xN0p4fY"
 
 COMPANY = {
@@ -45,21 +44,17 @@ GST_RATE = 0.10
 # =========================
 # SHEET LOADERS
 # =========================
+@st.cache_resource
+def private_sheets():
+    return PrivateSheets(SHEET_ID, st.secrets["google_service_account"])
+
 @st.cache_data(ttl=300)
 def load_sheet(tab_name: str) -> pd.DataFrame:
-    url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/gviz/tq?tqx=out:csv&sheet={tab_name}"
-    try:
-        df = pd.read_csv(url)
-    except Exception:
-        return pd.DataFrame()
-
-    # filter active rows if column exists (case-insensitive)
+    df = private_sheets().pricing(tab_name)
     cols_norm = {str(c).strip().lower(): c for c in df.columns}
     if "active" in cols_norm:
         active_col = cols_norm["active"]
-        active = df[active_col].astype(str).str.strip().str.lower()
-        df = df[active.isin(["true", "1", "yes", "y"])]
-
+        df = df[df[active_col].astype(str).str.strip().str.lower().isin(["true", "1", "yes", "y"])]
     return df
 
 
@@ -452,40 +447,12 @@ def save_quote_to_sheet(payload: dict) -> str:
         "line_items": payload_with_quote.get("line_items", []),
     }
 
-    r = requests.post(APPS_SCRIPT_URL, json=record, timeout=25)
-    r.raise_for_status()
+    private_sheets().save(record)
     return quote_id
 
 
 def search_quotes(phone=None, address=None, name=None):
-    phone = (phone or "").strip()
-    address = (address or "").strip()
-    name = (name or "").strip()
-
-    params = {"sheet_id": SHEET_ID}
-    if phone:
-        params["phone"] = phone
-    elif address:
-        params["address"] = address
-    elif name:
-        params["name"] = name
-    else:
-        return []
-
-    r = requests.get(APPS_SCRIPT_URL, params=params, timeout=25)
-
-    ct = (r.headers.get("Content-Type") or "").lower()
-    if "application/json" not in ct:
-        st.error(f"Apps Script did NOT return JSON.\nStatus: {r.status_code}\nContent-Type: {ct}")
-        st.code((r.text or "")[:1200])
-        return []
-
-    try:
-        return r.json()
-    except Exception:
-        st.error("Apps Script returned JSON content-type but body is not valid JSON.")
-        st.code((r.text or "")[:1200])
-        return []
+    return private_sheets().search(phone or "", address or "", name or "")
 
 
 def load_snapshot_into_state(snapshot: Any, loaded_quote_id: str = ""):
@@ -792,11 +759,17 @@ ensure_state()
 # =========================
 # LOAD ALL PRICING TABLES FROM SHEET
 # =========================
-products_df = load_sheet("products")
-install_df = load_sheet("install_only")
-removal_df = load_sheet("removal")
-skirting_df = load_sheet("skirting")
-addons_df = load_sheet("addons")
+try:
+    products_df = load_sheet("products")
+    install_df = load_sheet("install_only")
+    removal_df = load_sheet("removal")
+    skirting_df = load_sheet("skirting")
+    addons_df = load_sheet("addons")
+    if any(df.empty for df in (products_df, install_df, removal_df, skirting_df, addons_df)):
+        raise ValueError("Missing pricing data")
+except Exception:
+    st.error("Private pricing data is unavailable. Contact your administrator before preparing a quote.")
+    st.stop()
 
 
 # =========================
